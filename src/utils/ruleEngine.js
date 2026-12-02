@@ -256,7 +256,7 @@ export function computeDynamicOpr(leftCards = [], rightCards = [], missingSideRu
 
     if (absDiff >= 1.15 || (absDiff >= 0.85 && pos1Gap >= 2)) {
       suggestedVerdict = `${winner}_much_better`;
-    } else if (absDiff >= 0.42 || (absDiff >= 0.3 && pos1Gap >= 1)) {
+   } else if (absDiff >= 0.42 || (absDiff >= 0.22 && pos1Gap >= 1)) {
       suggestedVerdict = `${winner}_better`;
     } else {
       suggestedVerdict = `${winner}_slightly_better`;

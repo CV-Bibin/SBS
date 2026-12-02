@@ -1,7 +1,7 @@
 import Groq from 'groq-sdk';
 import { GoogleGenAI } from '@google/genai';
 import { CORE_VALIDATION_RULES } from './_guidelines/coreValidation.js';
-import { buildCardRubric } from './_guidelines/satisfactionRubric.js';
+import { buildCardRubric, buildBatchRubric } from './_guidelines/satisfactionRubric.js';
 import { OPR_RUBRIC } from './_guidelines/oprRubric.js';
 
 try {
@@ -45,23 +45,94 @@ function extractJsonObject(rawText) {
     .replace(/\s*```$/, '')
     .trim();
 
+  const tryParse = (str) => {
+    try {
+      return JSON.parse(str);
+    } catch {
+      // Clean trailing commas before } or ] and retry once
+      const cleaned = str.replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(cleaned);
+    }
+  };
+
   try {
-    return JSON.parse(withoutFences);
+    return tryParse(withoutFences);
   } catch {
+    // Fallback: slice from first '{' to last '}'
     const start = withoutFences.indexOf('{');
     const end = withoutFences.lastIndexOf('}');
     if (start !== -1 && end > start) {
-      return JSON.parse(withoutFences.slice(start, end + 1));
+      try {
+        return tryParse(withoutFences.slice(start, end + 1));
+      } catch {
+        // Fall through to error
+      }
     }
-    throw new Error('Model returned invalid JSON');
+    throw new Error(`JSON_PARSE_FAILED: Model returned invalid JSON (${withoutFences.slice(0, 80)})`);
   }
 }
 
-async function callGroqJson(groq, modelName, systemPrompt, userPayload, retries = 2) {
-  for (let attempt = 0; attempt <= retries; attempt++) {
+// Remember TPD-exhausted models in warm lambda memory to avoid wasting round-trips
+// Remember TPD-exhausted or blocked models in warm lambda memory
+const exhaustedModelUntil = new Map();
+
+function buildModelChain(primaryModel) {
+  const envExtras = (process.env.GROQ_FALLBACK_MODELS || '')
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  // Matches the 3 chat models enabled in your Groq org
+  const defaults = [
+    primaryModel,
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
+  ];
+
+  const candidates = envExtras.length > 0 ? [primaryModel, ...envExtras] : defaults;
+  return candidates.filter((m, idx, arr) => m && arr.indexOf(m) === idx);
+}
+
+async function callGeminiJsonFallback(systemPrompt, userPayload) {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error('All Groq models are unavailable/rate-limited and GEMINI_API_KEY is missing.');
+  }
+  const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+  const geminiModels = ['gemini-3.5-flash-lite', 'gemini-2.5-flash'];
+  let lastErr = null;
+
+  for (const gModel of geminiModels) {
+    try {
+      const res = await gemini.models.generateContent({
+        model: gModel,
+        contents: JSON.stringify(userPayload),
+        config: {
+          systemInstruction: systemPrompt,
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      });
+      return extractJsonObject(res?.text || '{}');
+    } catch (err) {
+      lastErr = err;
+      console.warn(`Gemini fallback ${gModel} failed:`, err?.message || err);
+    }
+  }
+
+  throw lastErr || new Error('Gemini JSON fallback failed.');
+}
+
+async function callGroqJson(groq, modelName, systemPrompt, userPayload) {
+  const chain = buildModelChain(modelName);
+  let lastError = null;
+
+  for (const candidateModel of chain) {
+    const blockedUntil = exhaustedModelUntil.get(candidateModel) || 0;
+    if (Date.now() < blockedUntil) continue;
+
     try {
       const completion = await groq.chat.completions.create({
-        model: modelName,
+        model: candidateModel,
         temperature: 0.1,
         response_format: { type: 'json_object' },
         messages: [
@@ -71,14 +142,59 @@ async function callGroqJson(groq, modelName, systemPrompt, userPayload, retries 
       });
       return extractJsonObject(completion.choices?.[0]?.message?.content || '{}');
     } catch (err) {
-      const isRateLimit = err?.status === 429 || /rate limit/i.test(err?.message || '');
-      if (isRateLimit && attempt < retries) {
-        await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+      lastError = err;
+      const msg = err?.message || '';
+      const status = err?.status;
+
+      // Let evaluateCardBatch's payload-shrinker handle 413 Request Too Large
+      if (status === 413 || /request too large/i.test(msg)) {
+        throw err;
+      }
+
+      const isDailyLimit = /tokens per day|\bTPD\b|requests per day|\bRPD\b/i.test(msg);
+      const isRateLimit = status === 429 || /rate limit/i.test(msg);
+      const isModelBlockedOrMissing =
+        status === 403 ||
+        status === 404 ||
+        /model_permission_blocked|blocked at the organization|model.*(not found|decommissioned|does not exist)/i.test(
+          msg
+        );
+
+      if (isDailyLimit || isModelBlockedOrMissing) {
+        // Cool down for 15 minutes in warm memory and fail over immediately
+        exhaustedModelUntil.set(candidateModel, Date.now() + 15 * 60 * 1000);
+        console.warn(`Skipping ${candidateModel} (TPD/blocked/missing):`, msg);
         continue;
       }
+
+      if (isRateLimit) {
+        // Per-minute burst limit (TPM/RPM) -> try next model immediately
+        console.warn(`Skipping ${candidateModel} (TPM/RPM burst):`, msg);
+        continue;
+      }
+
+      const isJsonError =
+   err instanceof SyntaxError ||
+   /JSON_PARSE_FAILED|json_validate_failed|response_format|Expected property name|Unexpected token/i.test(
+     msg
+   );
+
+ if (status >= 500 || isJsonError) {
+   console.warn(`Transient/JSON error on ${candidateModel}, falling back:`, msg);
+   continue;
+ }
+
       throw err;
     }
   }
+
+  // Final high-accuracy safety net: Gemini 2.5 Flash JSON mode
+  if (process.env.GEMINI_API_KEY) {
+    console.warn('All Groq models skipped; routing call to Gemini 2.5 Flash fallback.');
+    return callGeminiJsonFallback(systemPrompt, userPayload);
+  }
+
+  throw lastError || new Error('All configured LLM models failed.');
 }
 
 async function mapWithConcurrency(items, limit, fn) {
@@ -127,6 +243,20 @@ function normalizeEvaluatedCard(card, raw, pageContext, queryAnalysis, taskConte
   }
   if (queryAnalysis.requiresLocation && !isEnUs && !hasLocation) {
     flags = Array.from(new Set([...flags, 'dnl']));
+  }
+
+  // Section 6 Note 4: News article dated > 3 months NEWER than query date -> dnl + Not Satisfying
+  const isNewsCard =
+    (card.resultType || '').toLowerCase().includes('news') ||
+    queryAnalysis.intentType === 'news_event';
+  const pubMatch = (pageContext?.snippet || '').match(/PublishedDate:\s*([^\s|]+)/i);
+  if (isNewsCard && pubMatch?.[1] && taskContext.effectiveDate) {
+    const pubMs = Date.parse(pubMatch[1]);
+    const queryMs = Date.parse(taskContext.effectiveDate);
+    const THREE_MONTHS_MS = 92 * 24 * 60 * 60 * 1000;
+    if (!isNaN(pubMs) && !isNaN(queryMs) && pubMs - queryMs > THREE_MONTHS_MS) {
+      flags = Array.from(new Set([...flags, 'dnl']));
+    }
   }
 
   let grade = GRADE_RANK[raw?.grade] !== undefined ? raw.grade : 'Somewhat Satisfying';
@@ -217,7 +347,7 @@ Return valid JSON ONLY:
     try {
       const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
       const groundingPromise = gemini.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         contents: prompt,
         config: { tools: [{ googleSearch: {} }] },
       });
@@ -281,7 +411,7 @@ Return valid JSON ONLY mapping each exact URL string to a concise 2-3 sentence f
 
     const runGemini = async (tools) => {
       const callPromise = gemini.models.generateContent({
-        model: 'gemini-2.5-flash',
+        model: 'gemini-3.5-flash-lite',
         contents: prompt,
         config: { tools },
       });
@@ -389,16 +519,16 @@ Return JSON ONLY:
 
   const pageContext = scrapedPage
     ? {
-        finalUrl: scrapedPage.finalUrl || card.url,
-        status: scrapedPage.status ?? null,
-        isBroken: Boolean(scrapedPage.isBroken),
-        isScraperBlocked: Boolean(scrapedPage.isScraperBlocked),
-        isSubscriptionPaywall: Boolean(scrapedPage.isSubscriptionPaywall),
-        isSoft404OrParked: Boolean(scrapedPage.isSoft404OrParked),
-        isUserPastedLiveContent: isLivePaste,
-        indexedFallbackSummary: tier2Summary || null,
-        snippet: (scrapedPage.markdownSnippet || '').slice(0, maxSnippetChars),
-      }
+      finalUrl: scrapedPage.finalUrl || card.url,
+      status: scrapedPage.status ?? null,
+      isBroken: Boolean(scrapedPage.isBroken),
+      isScraperBlocked: Boolean(scrapedPage.isScraperBlocked),
+      isSubscriptionPaywall: Boolean(scrapedPage.isSubscriptionPaywall),
+      isSoft404OrParked: Boolean(scrapedPage.isSoft404OrParked),
+      isUserPastedLiveContent: isLivePaste,
+      indexedFallbackSummary: tier2Summary || null,
+      snippet: (scrapedPage.markdownSnippet || '').slice(0, maxSnippetChars),
+    }
     : null;
 
   const taskContext = {
@@ -440,12 +570,7 @@ async function evaluateCardBatch(
 ) {
   if (!cards.length) return [];
 
-  const rubricSet = new Set();
-  for (const card of cards) {
-    rubricSet.add(buildCardRubric(card, queryAnalysis));
-  }
-  const combinedRubric = Array.from(rubricSet).join('\n\n');
-
+  const combinedRubric = buildBatchRubric(cards, queryAnalysis);
   const systemPrompt = `You are an expert TryRating Search SBS v2.2.3 grader. Grade EACH result card deeply against the exact criteria below. Output valid JSON only.
 
 ${CORE_VALIDATION_RULES}
@@ -492,16 +617,16 @@ Return JSON ONLY:
       const isLivePaste = Boolean(scrapedPage?.isUserPastedLiveContent);
       const pageContext = scrapedPage
         ? {
-            finalUrl: scrapedPage.finalUrl || card.url,
-            status: scrapedPage.status ?? null,
-            isBroken: Boolean(scrapedPage.isBroken),
-            isScraperBlocked: Boolean(scrapedPage.isScraperBlocked),
-            isSubscriptionPaywall: Boolean(scrapedPage.isSubscriptionPaywall),
-            isSoft404OrParked: Boolean(scrapedPage.isSoft404OrParked),
-            isUserPastedLiveContent: isLivePaste,
-            indexedFallbackSummary: tier2Summaries[card.url] || null,
-            snippet: (scrapedPage.markdownSnippet || '').slice(0, maxSnippetChars),
-          }
+          finalUrl: scrapedPage.finalUrl || card.url,
+          status: scrapedPage.status ?? null,
+          isBroken: Boolean(scrapedPage.isBroken),
+          isScraperBlocked: Boolean(scrapedPage.isScraperBlocked),
+          isSubscriptionPaywall: Boolean(scrapedPage.isSubscriptionPaywall),
+          isSoft404OrParked: Boolean(scrapedPage.isSoft404OrParked),
+          isUserPastedLiveContent: isLivePaste,
+          indexedFallbackSummary: tier2Summaries[card.url] || null,
+          snippet: (scrapedPage.markdownSnippet || '').slice(0, maxSnippetChars),
+        }
         : null;
       pageContextMap.set(card.slotId, pageContext);
 
@@ -579,7 +704,7 @@ async function evaluateOpr(task, queryAnalysis, gradedBySlot, groq, modelName) {
 
   const leftSummary = summarizeSide(task.leftCards);
   const rightSummary = summarizeSide(task.rightCards);
- 
+
   const POS_WEIGHTS = [3.0, 2.0, 1.35, 0.95, 0.7, 0.5];
   const computeSideMetrics = (summary) => {
     let weightedSum = 0;
@@ -609,10 +734,10 @@ async function evaluateOpr(task, queryAnalysis, gradedBySlot, groq, modelName) {
   const missingSideInfo =
     leftSummary.length === 0 || rightSummary.length === 0
       ? {
-          leftCount: leftSummary.length,
-          rightCount: rightSummary.length,
-          note: 'One side has 0 results; apply Missing-Side rules and NEVER pick "same".',
-        }
+        leftCount: leftSummary.length,
+        rightCount: rightSummary.length,
+        note: 'One side has 0 results; apply Missing-Side rules and NEVER pick "same".',
+      }
       : null;
 
   const systemPrompt = `You are an expert TryRating Overall Preference Rating (OPR) grader.
@@ -624,7 +749,7 @@ Output valid JSON ONLY:
   "oprComment": ">=25 words stating presumed intent, comparing Left vs Right (grades, Pos 1 ranking, diversity), and justifying the verdict."
 }`;
 
- return callGroqJson(groq, modelName, systemPrompt, {
+  return callGroqJson(groq, modelName, systemPrompt, {
     query: task.query,
     presumedIntent: queryAnalysis.presumedIntent,
     missingSideInfo,
@@ -652,13 +777,13 @@ export default async function handler(req, res) {
     }
   }
 
- const {
-  task,
-  scrapedPages = {},
-  regradeSlotId = null,
-  oprOnly = false,
-  queryAnalysis: cachedAnalysis = null,
-} = body || {};
+  const {
+    task,
+    scrapedPages = {},
+    regradeSlotId = null,
+    oprOnly = false,
+    queryAnalysis: cachedAnalysis = null,
+  } = body || {};
   if (!task?.query) {
     return res.status(400).json({ error: 'Missing task.query in request body' });
   }
@@ -671,26 +796,26 @@ export default async function handler(req, res) {
     const primaryCards = allCards.filter((c) => !c.sameAsSlot);
 
     // Fast path 1: Recalculate OPR Verdict & Comment only (after manual card edits)
- if (oprOnly) {
-   const queryAnalysis =
-     cachedAnalysis && cachedAnalysis.presumedIntent
-       ? cachedAnalysis
-       : await analyzeQueryIntent(task, groq, modelName);
+    if (oprOnly) {
+      const queryAnalysis =
+        cachedAnalysis && cachedAnalysis.presumedIntent
+          ? cachedAnalysis
+          : await analyzeQueryIntent(task, groq, modelName);
 
-   const gradedBySlot = new Map(
-     allCards.map((c) => [
-       c.slotId,
-       { flags: c.flags || [], grade: c.grade, reason: c.aiReason || '' },
-     ])
-   );
+      const gradedBySlot = new Map(
+        allCards.map((c) => [
+          c.slotId,
+          { flags: c.flags || [], grade: c.grade, reason: c.aiReason || '' },
+        ])
+      );
 
-   const oprResult = await evaluateOpr(task, queryAnalysis, gradedBySlot, groq, modelName);
+      const oprResult = await evaluateOpr(task, queryAnalysis, gradedBySlot, groq, modelName);
 
-   return res.status(200).json({
-     oprVerdict: oprResult.oprVerdict || null,
-     oprComment: oprResult.oprComment || '',
-   });
- }
+      return res.status(200).json({
+        oprVerdict: oprResult.oprVerdict || null,
+        oprComment: oprResult.oprComment || '',
+      });
+    }
 
     // Fast path 2: 1-card "Paste & Re-Grade" from live browser text
     if (regradeSlotId) {

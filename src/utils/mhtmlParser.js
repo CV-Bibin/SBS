@@ -3,7 +3,6 @@
  */
 function decodeQuotedPrintable(input) {
   if (!input) return '';
-  // Remove soft line breaks (=\r\n, =\n, or =\r)
   const cleaned = input.replace(/=(?:\r\n|\n|\r)/g, '');
   const bytes = [];
 
@@ -78,7 +77,6 @@ function extractMimeParts(rawMhtml) {
     const trimmed = part.trim();
     if (!trimmed || trimmed === '--') continue;
 
-    // Separate headers from body
     const splitIndex = trimmed.search(/\r?\n\r?\n/);
     if (splitIndex === -1) continue;
 
@@ -108,13 +106,16 @@ function extractMimeParts(rawMhtml) {
         mainHtml = decodedHtml;
       }
       if (contentId) {
-        cidMap.set(contentId, decodedHtml);
-      }
-    } else if (contentType.startsWith('image/') && encoding === 'base64') {
-      const dataUri = `data:${contentType};base64,${bodyBlock.replace(/\s+/g, '')}`;
-      if (contentId) assetMap.set(`cid:${contentId}`, dataUri);
-      if (contentLocation) assetMap.set(contentLocation, dataUri);
-    }
+     cidMap.set(contentId.toLowerCase(), decodedHtml);
+   }
+   if (contentLocation && !contentLocation.includes('tryrating.com')) {
+     cidMap.set(contentLocation.replace(/^cid:/i, '').toLowerCase(), decodedHtml);
+   }
+ } else if (contentType.startsWith('image/') && encoding === 'base64') {
+   const dataUri = `data:${contentType};base64,${bodyBlock.replace(/\s+/g, '')}`;
+   if (contentId) assetMap.set(`cid:${contentId.toLowerCase()}`, dataUri);
+   if (contentLocation) assetMap.set(contentLocation.toLowerCase(), dataUri);
+ }
   }
 
   if (!mainHtml) {
@@ -146,21 +147,30 @@ function parseResultIframe(iframeHtml, assetMap = new Map()) {
   const knownTypes = [
     'Suggested Websites',
     'Suggested Website',
+    'Websites',
+    'Website',
+    'Top Hit',
     'Knowledge',
+    'Answers',
     'App Store',
+    'Apps',
     'Dictionary',
     'Flights',
     'Maps',
     'Movies',
     'Book Store',
+    'Books',
     'iTunes Store',
+    'Music',
     'TV Show',
+    'TV Shows',
     'News',
     'Sports',
     'Stocks',
     'Weather',
     'Web Images',
     'Web Videos',
+    'Web Video',
   ];
 
   let resultType = 'Suggested Website';
@@ -170,7 +180,8 @@ function parseResultIframe(iframeHtml, assetMap = new Map()) {
     .filter(Boolean);
 
   if (lines.length > 0 && knownTypes.some((t) => t.toLowerCase() === lines[0].toLowerCase())) {
-    resultType = lines[0];
+    const matchedType = lines[0];
+    resultType = /^websites?$/i.test(matchedType) ? 'Suggested Website' : matchedType;
   }
 
   let title = '';
@@ -204,7 +215,7 @@ function parseResultIframe(iframeHtml, assetMap = new Map()) {
   const imageUrls = Array.from(doc.querySelectorAll('img'))
     .map((img) => {
       const src = img.getAttribute('src')?.trim() || '';
-      return assetMap.get(src) || src;
+   return assetMap.get(src.toLowerCase()) || src;
     })
     .filter((src) => src && (src.startsWith('http') || src.startsWith('data:image')));
 
@@ -276,6 +287,7 @@ function extractQueryAndLinks(mainDoc, cidDocs) {
 
 /**
  * Extracts query context (locale, location, date) from main or CID frames.
+ * Properly handles empty locations like "issued this query from on 2022-07-25."
  */
 function extractQueryContext(mainDoc, cidDocs) {
   let contextText = '';
@@ -295,16 +307,68 @@ function extractQueryContext(mainDoc, cidDocs) {
 
   const localeMatch = contextText.match(/([a-z]{2}[_-][A-Z]{2}|English\s*\([A-Z]{2}\))/i);
   const dateMatch = contextText.match(/\b(\d{4}-\d{2}-\d{2})\b/);
+
+  let location = null;
   const locationMatch = contextText.match(
-    /(?:from|located in)\s+(.+?)(?=\s+on\s+\d{4}-\d{2}-\d{2}|[.\n]|$)/i
+    /(?:from|located in)\s+(.*?)(?=\s+on\s+\d{4}-\d{2}-\d{2}|[.\n]|$)/i
   );
+  if (locationMatch?.[1]) {
+    const cleanedLoc = locationMatch[1].replace(/^[,;\s-]+|[,;\s-]+$/g, '').trim();
+    if (
+      cleanedLoc &&
+      !/^(?:on\s+\d{4}-\d{2}-\d{2}|unknown|missing|none|n\/a)$/i.test(cleanedLoc)
+    ) {
+      location = cleanedLoc;
+    }
+  }
 
   return {
     raw: contextText,
     locale: localeMatch ? localeMatch[1] : 'en-US',
-    location: locationMatch ? locationMatch[1].trim() : null,
+    location,
     date: dateMatch ? dateMatch[1] : null,
   };
+}
+
+/**
+ * Determines whether a td.sbs-item cell is visually on the Left or Right side.
+ * Priority: 1. Visual column index inside parent <tr> (0 = Left, 1 = Right)
+ *           2. Explicit "Same as R#" (means Left) / "Same as L#" (means Right)
+ *           3. Fallback to CSS class sbs-side-left / sbs-side-right
+ */
+function detectVisualSide(cell, sameAsSlot) {
+  const row = cell.closest('tr');
+  if (row) {
+    const rowCells = Array.from(row.children).filter(
+      (el) => el.tagName === 'TD' || el.tagName === 'TH'
+    );
+    const colIndex = rowCells.indexOf(cell);
+    if (rowCells.length >= 2) {
+      if (colIndex === 0) return true;
+      if (colIndex === rowCells.length - 1) return false;
+    }
+  }
+
+  if (sameAsSlot) {
+    if (/^R\d+$/i.test(sameAsSlot)) return true;
+    if (/^L\d+$/i.test(sameAsSlot)) return false;
+  }
+
+  if (cell.classList.contains('sbs-side-left')) return true;
+  if (cell.classList.contains('sbs-side-right')) return false;
+  return true;
+}
+
+function relabelSide(cards, prefix) {
+  return cards.map((card, idx) => {
+    const rank = card.rank || idx + 1;
+    return {
+      ...card,
+      side: prefix,
+      rank,
+      slotId: `${prefix}${rank}`,
+    };
+  });
 }
 
 /**
@@ -342,42 +406,41 @@ export function parseTryRatingMhtml(rawMhtml) {
   const queryContext = extractQueryContext(doc, cidDocs);
 
   // 4. Side-by-Side Result Cards (Left & Right)
-  const leftCards = [];
-  const rightCards = [];
-  let leftFallback = 0;
-  let rightFallback = 0;
+  let leftCards = [];
+  let rightCards = [];
 
   const cells = doc.querySelectorAll('td.sbs-item');
   cells.forEach((cell) => {
-    const isLeft = cell.classList.contains('sbs-side-left');
-    const side = isLeft ? 'L' : 'R';
-    const fallbackRank = isLeft ? ++leftFallback : ++rightFallback;
-    const rankText = cell.querySelector('.sbs-item-number')?.textContent?.trim() || '';
-    const rankMatch = rankText.match(/\d+/);
-    const rank = rankMatch ? parseInt(rankMatch[0], 10) : fallbackRank;
-    const slotId = `${side}${rank}`;
-
     const sameAsText =
       cell.querySelector('.items-same-as')?.textContent?.trim() || 'Only in this list';
     const sameAsMatch = sameAsText.match(/Same as\s+([LR]\d+)/i);
     const sameAsSlot = sameAsMatch ? sameAsMatch[1].toUpperCase() : null;
 
     const iframe = cell.querySelector('.sbs-item-info iframe');
-const src = iframe?.getAttribute('src') || '';
-const cid = src.replace(/^cid:/i, '');
-const iframeHtml = cidMap.get(cid) || '';
-const parsedCard = parseResultIframe(iframeHtml);
+    const src = iframe?.getAttribute('src') || '';
+    const cid = src.replace(/^cid:/i, '').toLowerCase();
+    const iframeHtml = cidMap.get(cid) || '';
+    const parsedCard = parseResultIframe(iframeHtml, assetMap);
 
-// Skip empty table cells when Left and Right sides have unequal result counts
-const hasCardContent = Boolean(
-  parsedCard.title?.trim() ||
-    parsedCard.url?.trim() ||
-    parsedCard.contentText?.trim() ||
-    (parsedCard.imageUrls && parsedCard.imageUrls.length > 0)
-);
-if (!hasCardContent) return;
+    // Skip empty table cells when Left and Right sides have unequal result counts
+    const hasCardContent = Boolean(
+      parsedCard.title?.trim() ||
+        parsedCard.url?.trim() ||
+        parsedCard.contentText?.trim() ||
+        (parsedCard.imageUrls && parsedCard.imageUrls.length > 0)
+    );
+    if (!hasCardContent) return;
 
-const cardObj = {
+    const isLeft = detectVisualSide(cell, sameAsSlot);
+    const side = isLeft ? 'L' : 'R';
+    const rankText = cell.querySelector('.sbs-item-number')?.textContent?.trim() || '';
+    const rankMatch = rankText.match(/\d+/);
+    const rank = rankMatch
+      ? parseInt(rankMatch[0], 10)
+      : (isLeft ? leftCards.length : rightCards.length) + 1;
+    const slotId = `${side}${rank}`;
+
+    const cardObj = {
       slotId,
       side,
       rank,
@@ -398,11 +461,24 @@ const cardObj = {
     else rightCards.push(cardObj);
   });
 
+ // Safety cross-check: Left cards can only say "Same as R#", Right cards only "Same as L#"
+  const leftInverted = leftCards.some((c) => /^L\d+$/i.test(c.sameAsSlot || ''));
+  const rightInverted = rightCards.some((c) => /^R\d+$/i.test(c.sameAsSlot || ''));
+  const leftValid = leftCards.some((c) => /^R\d+$/i.test(c.sameAsSlot || ''));
+  const rightValid = rightCards.some((c) => /^L\d+$/i.test(c.sameAsSlot || ''));
+
+  if ((leftInverted || rightInverted) && !leftValid && !rightValid) {
+    const origLeft = leftCards;
+    leftCards = relabelSide(rightCards, 'L');
+    rightCards = relabelSide(origLeft, 'R');
+  }
+
   // 5. Missing-Side UI Rule Detection
   const taskValidationCid = doc
     .querySelector('[data-cy="cy-extra-wrapper-task_validations"] iframe')
     ?.getAttribute('src')
-    ?.replace(/^cid:/i, '');
+    ?.replace(/^cid:/i, '')
+?.toLowerCase();
   const taskValidationHtml = taskValidationCid ? cidMap.get(taskValidationCid) || '' : '';
 
   return {

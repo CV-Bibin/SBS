@@ -4,6 +4,8 @@ SATISFACTION SCALE & CORE PRINCIPLES (Section 2.4):
 - Satisfying (S): Many users would be interested. Helpful/authoritative, or 1 step away (e.g. requires clicking/scrolling, one of several good aggregators/tools, or covers main intent while missing a minor/secondary constraint).
 - Somewhat Satisfying (SS): Some users may find it useful, but not what most searchers wanted (indirectly related, uncommon/secondary interpretation, distant but accessible, overly specific, or stale current-event news).
 - Not Satisfying (NS): Off-topic, wrong transaction/entity intent, wrong state/country on local/locale-sensitive query, incorrect/misleading info, or any validation flag selected.
+- Anti-Rank Bias (Sec 2.5): Use web search ONLY to confirm query meaning and dominant interpretation; NEVER assign a grade based on where a URL ranks on Google or Bing.
+- Info Card Timestamps & Related Words: Dynamic facts on Knowledge Cards (e.g. net worth) require a year attached to stay HS (otherwise S). A Dictionary card defining a related root word instead of the exact queried word (e.g. "fleeting meaning" -> "fleet") is SS max.
 
 KEY PRINCIPLES:
 - Degrees of Separation: Each hop away from the queried entity lowers the grade by 1 level (e.g. Beyoncé -> official site HS, album S, Rolling Stone review SS, reviewer Twitter NS). Bidirectional 1-degree links also apply: Performer -> Work (e.g. "taylor swift" -> "Lover" album = S) and Creative Work -> Creator (e.g. "fleabag" -> Phoebe Waller-Bridge = S); pre-fame/earlier band hops (e.g. "billy idol" -> "Generation X" = 2 hops) are SS.
@@ -18,6 +20,7 @@ const AMBIGUITY_AND_LOCALE_RULES = `
 AMBIGUITY & INTERPRETATIONS:
 - Dominant interpretation exists: grade dominant normally; grade secondary interpretation as "Somewhat Satisfying" max (e.g. "michael jordan" -> actor Michael B. Jordan = SS).
 - Multiple interpretations, NONE dominant (e.g. "um athletics"): cap "Highly Satisfying" -> "Satisfying".
+- Web Location Mismatch: Even on regular Web Results (not Maps), a local business/service in the wrong state or distant country ("farmers insurance" in TX -> Hawaii; "harold's kitchen menu" in VA -> Canada) is "Not Satisfying". A prominent foreign publication sharing the same name ("el pais" in Colombia -> Madrid) is "Somewhat Satisfying".
 
 LOCALE SENSITIVITY:
 - Explicitly locale-sensitive ("amazon france") or implicitly locale-sensitive ("ticketmaster" in US -> ticketmaster.co.uk; "do I need a visa to visit japan" in en-IN -> US state.gov): wrong locale -> "Not Satisfying".
@@ -101,6 +104,38 @@ export function buildCardRubric(card, queryAnalysis = {}) {
   if (queryAnalysis.intentType === 'news_event' && !rType.includes('news')) {
     sections.push(TYPE_RULES.news);
   }
+
+  return sections.join('\n\n');
+}
+
+export function buildBatchRubric(cards = [], queryAnalysis = {}) {
+  const sections = [BASE_SATISFACTION_RULES, AMBIGUITY_AND_LOCALE_RULES];
+  const addedTypes = new Set();
+
+  const addType = (key) => {
+    if (!addedTypes.has(key) && TYPE_RULES[key]) {
+      addedTypes.add(key);
+      sections.push(TYPE_RULES[key]);
+    }
+  };
+
+  for (const card of cards) {
+    const rType = (card.resultType || 'Suggested Website').toLowerCase();
+    if (rType.includes('map')) addType('maps');
+    else if (rType.includes('news')) addType('news');
+    else if (rType.includes('app') || rType.includes('itunes')) addType('apps');
+    else if (rType.includes('image')) addType('images');
+    else if (
+      /knowledge|dictionary|weather|stocks|sports|flights|movies|tv show|book|video/i.test(rType)
+    ) {
+      addType('directOrMedia');
+    } else {
+      addType('web');
+    }
+  }
+
+  if (queryAnalysis.intentType === 'product') addType('products');
+  if (queryAnalysis.intentType === 'news_event') addType('news');
 
   return sections.join('\n\n');
 }
