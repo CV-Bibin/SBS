@@ -84,18 +84,47 @@ function stripCardForStorage(card) {
   return { ...rest, inspectionSummary };
 }
 
+function sanitizeForFirestore(value) {
+  if (value === undefined) return null;
+  if (value === null || typeof value !== 'object') return value;
+
+  if (Array.isArray(value)) {
+    const out = [];
+    for (const item of value) {
+      if (item === undefined) continue;
+      if (Array.isArray(item)) {
+        // Firestore forbids nested arrays -> flatten nested arrays safely
+        const flattened = sanitizeForFirestore(item);
+        out.push(...flattened);
+      } else {
+        out.push(sanitizeForFirestore(item));
+      }
+    }
+    return out;
+  }
+
+  const cleanObj = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (v === undefined) continue;
+    cleanObj[k] = sanitizeForFirestore(v);
+  }
+  return cleanObj;
+}
+
 export async function saveRatedTask(uid, taskData, queryMeta = {}) {
-  const taskId = taskData.requestId || `task_${Date.now()}`;
+  const taskId = String(taskData.requestId || taskData.id || `task_${Date.now()}`);
   const ref = doc(collection(db, 'users', uid, 'tasks'), taskId);
   const { missingSideRuleHtml, ...restTask } = taskData;
 
-  const cleanPayload = JSON.parse(
-    JSON.stringify({
-      ...restTask,
-      leftCards: (taskData.leftCards || []).map(stripCardForStorage),
-      rightCards: (taskData.rightCards || []).map(stripCardForStorage),
-      queryMeta,
-    })
+  const cleanPayload = sanitizeForFirestore(
+    JSON.parse(
+      JSON.stringify({
+        ...restTask,
+        leftCards: (taskData.leftCards || []).map(stripCardForStorage),
+        rightCards: (taskData.rightCards || []).map(stripCardForStorage),
+        queryMeta,
+      })
+    )
   );
 
   await setDoc(
